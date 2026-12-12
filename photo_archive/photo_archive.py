@@ -80,14 +80,14 @@ def archive_photo(src: Path, archive_root: Path, conn: sqlite3.Connection, dry_r
     if dry_run:
         print(f"[DRY RUN] Would copy: {src.name} → {dest_file}")
     else:
-        shutil.copy2(src, dest_file)
+        shutil.move(src, dest_file)
         # Update SQLite immediately after successful copy
         conn.execute(
             "INSERT INTO photo_index (hash, file_path) VALUES (?, ?)", 
             (file_hash, str(dest_file))
         )
         conn.commit()
-        print(f"Copied: {src.name} → {dest_file}")
+        print(f"Moved: {src.name} → {dest_file}")
 
 def main():
     parser = argparse.ArgumentParser(
