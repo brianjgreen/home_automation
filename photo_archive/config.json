@@ -1,0 +1,8 @@
+{
+    "src_dir": "/path/to/your/imports",
+    "dest_dir": "/path/to/your/archive",
+    "db_name": ".photo_index.db",
+    "log_file": "archive.log",
+    "allowed_extensions": [".jpg", ".jpeg", ".png", ".heic", ".cr2", ".nef"],
+    "dry_run": false
+}

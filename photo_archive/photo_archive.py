@@ -2,27 +2,18 @@
 
 import argparse
 import hashlib
-import json
-import shutil
-import subprocess
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-# Requires Python 3.11+ and exiftool
+# Requires Python 3.11+
 DB_FILENAME = ".photo_index.db"
 
 def get_db_connection(archive_dir: Path) -> sqlite3.Connection:
     db_path = archive_dir / DB_FILENAME
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}. Is {archive_dir} an archive directory?")
     conn = sqlite3.connect(db_path)
-    # Create the table if it doesn't exist
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS photo_index (
-            hash TEXT PRIMARY KEY,
-            file_path TEXT NOT NULL
-        )
-    ''')
     return conn
 
 def compute_file_hash(path: Path) -> str:
@@ -30,86 +21,73 @@ def compute_file_hash(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
-def heic_metadata(path: Path):
-    result = subprocess.run(["exiftool", "-json", str(path)], capture_output=True, text=True)
-    try:
-        return json.loads(result.stdout)[0]
-    except (IndexError, json.JSONDecodeError):
-        return {}
-
-def extract_exif_datetime(path: Path) -> Optional[datetime]:
-    creation_tags = ["DateTimeOriginal", "CreateDate", "DateTime"]
-    metadata = heic_metadata(path)
-    for tag in creation_tags:
-        value = metadata.get(tag)
-        if value:
-            try:
-                return datetime.strptime(value, "%Y:%m:%d %H:%M:%S")
-            except ValueError:
-                continue
-    return None
-
-def determine_photo_date(path: Path) -> datetime:
-    exif_dt = extract_exif_datetime(path)
-    if exif_dt:
-        return exif_dt
-    return datetime.fromtimestamp(path.stat().st_mtime)
-
 def is_duplicate(conn: sqlite3.Connection, file_hash: str) -> Optional[str]:
     cursor = conn.cursor()
     cursor.execute("SELECT file_path FROM photo_index WHERE hash = ?", (file_hash,))
     row = cursor.fetchone()
     return row[0] if row else None
 
-def archive_photo(src: Path, archive_root: Path, conn: sqlite3.Connection, dry_run: bool):
-    file_hash = compute_file_hash(src)
-    
-    existing_path = is_duplicate(conn, file_hash)
-    if existing_path:
-        print(f"Duplicate detected, skipping: {src.name} (exists at {existing_path})")
-        return
-
-    dt = determine_photo_date(src)
-    dest_dir = archive_root / f"{dt.year}" / f"{dt.month:02d}"
-    
-    if not dry_run:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-    
-    dest_file = dest_dir / src.name
-
-    if dry_run:
-        print(f"[DRY RUN] Would copy: {src.name} → {dest_file}")
-    else:
-        shutil.move(src, dest_file)
-        # Update SQLite immediately after successful copy
-        conn.execute(
-            "INSERT INTO photo_index (hash, file_path) VALUES (?, ?)", 
-            (file_hash, str(dest_file))
-        )
-        conn.commit()
-        print(f"Moved: {src.name} → {dest_file}")
-
 def main():
     parser = argparse.ArgumentParser(
-        description="Import photos to SQLite-indexed archive."
+        description="Check if photos in an import directory are already in the archive."
     )
-    parser.add_argument("import_dir", type=Path, help="Source directory")
-    parser.add_argument("archive_dir", type=Path, help="Archive directory")
-    parser.add_argument("--dry-run", action="store_true", help="Simulate actions")
+    parser.add_argument("import_dir", type=Path, help="Source directory to check")
+    parser.add_argument("archive_dir", type=Path, help="Archive directory containing the index")
 
     args = parser.parse_args()
 
-    if not args.archive_dir.exists() and not args.dry_run:
-        args.archive_dir.mkdir(parents=True)
-
-    conn = get_db_connection(args.archive_dir)
+    if not args.archive_dir.is_dir():
+        print(f"Error: Archive directory {args.archive_dir} does not exist or is not a directory.")
+        return
 
     try:
-        for path in args.import_dir.rglob("*"):
-            if path.is_file() and path.name != ".DS_Store":
-                archive_photo(path, args.archive_dir, conn, args.dry_run)
+        conn = get_db_connection(args.archive_dir)
+    except FileNotFoundError as e:
+        print(e)
+        return
+
+    try:
+        missing_files = []
+        found_count = 0
+        missing_count = 0
+        
+        print(f"Checking files in {args.import_dir} against {args.archive_dir}...")
+        
+        # Collect all files first to get a total count for progress/summary
+        files_to_check = [p for p in args.import_dir.rglob("*") if p.is_file() and p.name != ".DS_Store"]
+        
+        for path in files_to_check:
+            try:
+                file_hash = compute_file_hash(path)
+                existing_path = is_duplicate(conn, file_hash)
+                
+                if existing_path:
+                    print(f"FOUND: {path.relative_to(args.import_dir)} (exists at {existing_path})")
+                    found_count += 1
+                else:
+                    rel_path = path.relative_to(args.import_dir)
+                    print(f"MISSING: {rel_path}")
+                    missing_files.append(rel_path)
+                    missing_count += 1
+            except Exception as e:
+                print(f"ERROR: Could not process {path.name}: {e}")
+        
+        print(f"\nSummary:")
+        print(f"  Total files checked: {found_count + missing_count}")
+        print(f"  Found in archive:    {found_count}")
+        print(f"  Missing from archive: {missing_count}")
+
+        if missing_count > 0:
+            print("\nMissing files:")
+            for f in missing_files:
+                print(f"  - {f}")
+            exit(1)
+        else:
+            exit(0)
+
     finally:
         conn.close()
 
 if __name__ == "__main__":
     main()
+
